@@ -1,0 +1,15 @@
+# Build output
+build/
+
+# macOS
+.DS_Store
+
+# Xcode user data
+xcuserdata/
+*.xcuserstate
+
+# Xcode workspace settings (user-specific)
+*.xcworkspace/xcuserdata/
+
+# Cursor IDE
+.cursor/
