@@ -2,14 +2,21 @@
 #import "BubbleView.h"
 #import "AquaSendButton.h"
 #import "ChatService.h"
+#import "ConversationStore.h"
 
 static NSString *const kDefaultServerURL  = @"http://192.168.31.13:18789";
 static NSString *const kDefaultAuthToken  = @"0f44a14079075fb0e5b07869325d17a81649de533670f129";
 static NSString *const kServerURLKey      = @"RelicServerURL";
 static NSString *const kAuthTokenKey      = @"RelicAuthToken";
-static NSString *const kDisplayMsgsKey    = @"RelicClaw_DisplayMessages";
 
 static const NSInteger kMaxDisplayMessages = 200;
+static const NSTimeInterval kStreamingRefreshInterval = 0.08;
+
+static UIColor *ConversationBackgroundColor(void) {
+    static UIColor *c = nil;
+    if (!c) c = [UIColor whiteColor];
+    return c;
+}
 
 static UIColor *RelicBubbleColor(void) {
     static UIColor *c = nil;
@@ -42,33 +49,41 @@ static UIColor *UserBubbleColor(void) {
     /* Streaming state */
     BubbleView       *_streamingBubble;
     NSString         *_currentStreamText;
+    BOOL              _streamRefreshScheduled;
 
     /* View-recycling fields */
     NSMutableArray      *_layoutCache;     /* array of {y, height} dicts, 1:1 with _displayMessages */
     NSMutableDictionary *_visibleBubbles;  /* index (NSNumber) → BubbleView currently on-screen */
+    NSMutableArray      *_bubbleReusePool;
+    NSInteger            _tiledRangeStart;
+    NSInteger            _tiledRangeEnd;
+    NSString            *_conversationId;
+}
+
+- (id)initWithConversationId:(NSString *)conversationId
+{
+    self = [super init];
+    if (self) {
+        _conversationId = [conversationId length] > 0 ? [conversationId copy] : @"default";
+    }
+    return self;
 }
 
 - (void)viewDidLoad
 {
     [super viewDidLoad];
 
-    self.title = @"RelicClaw";
-    self.view.backgroundColor = [UIColor whiteColor];
-
-    // Settings button in nav bar
-    UIBarButtonItem *settingsBtn = [[UIBarButtonItem alloc]
-        initWithTitle:@"\xE8\xAE\xBE\xE7\xBD\xAE"
-                style:UIBarButtonItemStylePlain
-               target:self
-               action:@selector(showSettings)];
-    self.navigationItem.rightBarButtonItem = settingsBtn;
+    self.navigationItem.title = @"";
+    self.view.backgroundColor = ConversationBackgroundColor();
 
     // Init ChatService
     NSString *savedURL   = [[NSUserDefaults standardUserDefaults] stringForKey:kServerURLKey];
     NSString *savedToken = [[NSUserDefaults standardUserDefaults] stringForKey:kAuthTokenKey];
     if (!savedURL)   savedURL   = kDefaultServerURL;
     if (!savedToken) savedToken = kDefaultAuthToken;
-    _chatService = [[ChatService alloc] initWithServerURL:savedURL authToken:savedToken];
+    _chatService = [[ChatService alloc] initWithServerURL:savedURL
+                                                authToken:savedToken
+                                           conversationId:_conversationId];
     _chatService.delegate = self;
 
     CGFloat screenW = self.view.bounds.size.width;
@@ -83,7 +98,7 @@ static UIColor *UserBubbleColor(void) {
     _scrollView = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 0, screenW,
                     screenH - _inputBarH)];
     _scrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _scrollView.backgroundColor = [UIColor whiteColor];
+    _scrollView.backgroundColor = ConversationBackgroundColor();
     _scrollView.alwaysBounceVertical = YES;
     _scrollView.delegate = self;
     [self.view addSubview:_scrollView];
@@ -92,14 +107,14 @@ static UIColor *UserBubbleColor(void) {
     _inputBar = [[UIView alloc] initWithFrame:CGRectMake(0, screenH - _inputBarH,
                                                           screenW, _inputBarH)];
     _inputBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
-    _inputBar.backgroundColor = [UIColor clearColor];
+    _inputBar.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1.0];
 
-    // Gradient background: rgba(249,249,249,0.2) → rgba(240,240,240,0.2)
+    // Keep the input area neutral so the chat background does not tint it.
     CAGradientLayer *barGrad = [CAGradientLayer layer];
     barGrad.frame = _inputBar.bounds;
     barGrad.colors = @[
-        (id)[UIColor colorWithRed:0.976 green:0.976 blue:0.976 alpha:0.2].CGColor,
-        (id)[UIColor colorWithRed:0.941 green:0.941 blue:0.941 alpha:0.2].CGColor
+        (id)[UIColor colorWithRed:0.985 green:0.985 blue:0.985 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.94 green:0.94 blue:0.94 alpha:1.0].CGColor
     ];
     barGrad.startPoint = CGPointMake(0.5, 0);
     barGrad.endPoint = CGPointMake(0.5, 1);
@@ -131,7 +146,8 @@ static UIColor *UserBubbleColor(void) {
     CGFloat tfY = (_inputBarH - tfH) / 2.0;
     CGFloat tfW = screenW - tfX - btnW - pad * 2;
 
-    // Text field (no border, transparent bg)
+    // Text field uses an opaque white fill so the blue-gray page background
+    // does not bleed into the composer.
     _textField = [[UITextField alloc] initWithFrame:CGRectMake(tfX, tfY, tfW, tfH)];
     _textField.borderStyle = UITextBorderStyleNone;
     _textField.font = [UIFont systemFontOfSize:13];
@@ -139,8 +155,12 @@ static UIColor *UserBubbleColor(void) {
     _textField.returnKeyType = UIReturnKeySend;
     _textField.delegate = self;
     _textField.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    _textField.backgroundColor = [UIColor clearColor];
+    _textField.backgroundColor = [UIColor colorWithWhite:1.0 alpha:1.0];
     _textField.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+    _textField.layer.cornerRadius = tfH / 2.0;
+    _textField.layer.masksToBounds = YES;
+    _textField.layer.borderColor = [UIColor colorWithWhite:0.72 alpha:1.0].CGColor;
+    _textField.layer.borderWidth = 0.5;
 
     UIView *paddingView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, tfH)];
     _textField.leftView = paddingView;
@@ -181,9 +201,12 @@ static UIColor *UserBubbleColor(void) {
     // Init layout cache and visible-bubbles tracking
     _layoutCache = [[NSMutableArray alloc] init];
     _visibleBubbles = [[NSMutableDictionary alloc] init];
+    _bubbleReusePool = [[NSMutableArray alloc] init];
+    _tiledRangeStart = NSNotFound;
+    _tiledRangeEnd = NSNotFound;
 
     // Restore saved messages or show greeting
-    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kDisplayMsgsKey];
+    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:[self displayMessagesKey]];
     if ([saved count] > 0) {
         _displayMessages = [saved mutableCopy];
         /* Batch-compute layouts only; views created lazily by tileVisibleBubbles */
@@ -241,10 +264,11 @@ static UIColor *UserBubbleColor(void) {
         @"time":   time
     };
     [_displayMessages addObject:record];
-    [self persistDisplayMessages];
-
     [self appendLayoutForRecord:record];
+    [self persistDisplayMessages];
+    [self updateConversationPreviewWithText:text];
     _scrollView.contentSize = CGSizeMake(self.view.bounds.size.width, _nextY + 10);
+    [self invalidateTiledRange];
     [self tileVisibleBubbles];
     [self scrollToBottom];
 }
@@ -269,71 +293,60 @@ static UIColor *UserBubbleColor(void) {
     CGFloat rangeTop    = viewportTop - buffer;
     CGFloat rangeBottom = viewportBottom + buffer;
 
-    NSUInteger count = [_layoutCache count];
-    NSMutableSet *needed = [NSMutableSet set];
+    NSInteger neededStart = NSNotFound;
+    NSInteger neededEnd = NSNotFound;
+    [self neededBubbleRangeForTop:rangeTop bottom:rangeBottom start:&neededStart end:&neededEnd];
 
-    if (count > 0) {
-        NSUInteger lo = 0, hi = count;
-        while (lo < hi) {
-            NSUInteger mid = (lo + hi) / 2;
-            CGFloat y = [[[_layoutCache objectAtIndex:mid] objectForKey:@"y"] floatValue];
-            CGFloat h = [[[_layoutCache objectAtIndex:mid] objectForKey:@"h"] floatValue];
-            if ((y + h) < rangeTop) lo = mid + 1;
-            else hi = mid;
-        }
-        for (NSUInteger i = lo; i < count; i++) {
-            CGFloat y = [[[_layoutCache objectAtIndex:i] objectForKey:@"y"] floatValue];
-            if (y > rangeBottom) break;
-            [needed addObject:@(i)];
-        }
+    NSInteger expectedVisibleCount = 0;
+    if (neededStart != NSNotFound && neededEnd != NSNotFound) {
+        expectedVisibleCount = neededEnd - neededStart + 1;
     }
 
-    /* Remove bubbles that scrolled out of range.
-       Use actual frame bounds as safety net for tall bubbles whose
-       cached height may diverge from the real rendered height. */
+    if (_tiledRangeStart == neededStart &&
+        _tiledRangeEnd == neededEnd &&
+        (NSInteger)[_visibleBubbles count] == expectedVisibleCount) {
+        return;
+    }
+
     for (NSNumber *key in [_visibleBubbles allKeys]) {
-        if (![needed containsObject:key]) {
-            BubbleView *bv = [_visibleBubbles objectForKey:key];
-            CGFloat bvTop = bv.frame.origin.y;
-            CGFloat bvBot = bvTop + bv.frame.size.height;
-            if (bvBot < rangeTop || bvTop > rangeBottom) {
-                [bv removeFromSuperview];
-                [_visibleBubbles removeObjectForKey:key];
-            }
+        NSInteger index = [key integerValue];
+        if (neededStart == NSNotFound || index < neededStart || index > neededEnd) {
+            [self recycleBubble:[_visibleBubbles objectForKey:key]];
+            [_visibleBubbles removeObjectForKey:key];
         }
     }
 
-    /* Create bubbles that just entered range */
-    for (NSNumber *key in needed) {
-        if ([_visibleBubbles objectForKey:key]) continue; /* already on screen */
+    if (neededStart != NSNotFound && neededEnd != NSNotFound) {
+        for (NSInteger idx = neededStart; idx <= neededEnd; idx++) {
+            NSNumber *key = @(idx);
+            if ([_visibleBubbles objectForKey:key]) continue;
 
-        NSUInteger idx = [key unsignedIntegerValue];
-        NSDictionary *record = [_displayMessages objectAtIndex:idx];
-        NSDictionary *layout = [_layoutCache objectAtIndex:idx];
-        BubbleSide side = (BubbleSide)[[record objectForKey:@"side"] intValue];
-        UIColor *color = (side == BubbleSideRight) ? UserBubbleColor() : RelicBubbleColor();
-
-        BubbleView *bubble = [BubbleView bubbleWithSender:[record objectForKey:@"sender"]
-                                                     time:[record objectForKey:@"time"]
-                                                     text:[record objectForKey:@"text"]
-                                                     side:side
-                                                    color:color
-                                                 maxWidth:_maxBubbleW];
-        CGRect f = bubble.frame;
-        f.origin = CGPointMake(_margin, [[layout objectForKey:@"y"] floatValue]);
-        bubble.frame = f;
-        [_scrollView addSubview:bubble];
-        [_visibleBubbles setObject:bubble forKey:key];
+            NSDictionary *record = [_displayMessages objectAtIndex:(NSUInteger)idx];
+            NSDictionary *layout = [_layoutCache objectAtIndex:(NSUInteger)idx];
+            BubbleView *bubble = [self bubbleViewForRecord:record];
+            CGRect f = bubble.frame;
+            f.origin = CGPointMake(_margin, [[layout objectForKey:@"y"] floatValue]);
+            bubble.frame = f;
+            [_scrollView addSubview:bubble];
+            [_visibleBubbles setObject:bubble forKey:key];
+        }
     }
+
+    _tiledRangeStart = neededStart;
+    _tiledRangeEnd = neededEnd;
 }
 
 - (void)persistDisplayMessages
 {
+    BOOL didTrim = NO;
     while ([_displayMessages count] > kMaxDisplayMessages) {
         [_displayMessages removeObjectAtIndex:0];
-        if ([_layoutCache count] > 0) [_layoutCache removeObjectAtIndex:0];
+        didTrim = YES;
     }
-    [[NSUserDefaults standardUserDefaults] setObject:[_displayMessages copy] forKey:kDisplayMsgsKey];
+    if (didTrim) {
+        [self rebuildLayoutsFromMessages];
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:[_displayMessages copy] forKey:[self displayMessagesKey]];
 }
 
 - (void)scrollToBottom
@@ -371,12 +384,11 @@ static UIColor *UserBubbleColor(void) {
 
 - (void)showTypingIndicator
 {
-    _typingBubble = [BubbleView bubbleWithSender:@"RelicClaw"
-                                            time:@""
-                                            text:@"..."
-                                            side:BubbleSideLeft
-                                           color:RelicBubbleColor()
-                                        maxWidth:_maxBubbleW];
+    _typingBubble = [self bubbleViewWithSender:@"RelicClaw"
+                                          time:@""
+                                          text:@"..."
+                                          side:BubbleSideLeft
+                                         color:RelicBubbleColor()];
     CGRect f = _typingBubble.frame;
     f.origin = CGPointMake(_margin, _nextY);
     _typingBubble.frame = f;
@@ -391,7 +403,7 @@ static UIColor *UserBubbleColor(void) {
 - (void)removeTypingIndicator
 {
     if (_typingBubble) {
-        [_typingBubble removeFromSuperview];
+        [self recycleBubble:_typingBubble];
         _typingBubble = nil;
     }
 }
@@ -405,29 +417,32 @@ static UIColor *UserBubbleColor(void) {
     if (!_streamingBubble) {
         [self removeTypingIndicator];
     }
-    [self rebuildStreamingBubble];
+    [self scheduleStreamingBubbleRefresh];
 }
 
 - (void)rebuildStreamingBubble
 {
-    if (_streamingBubble) {
-        [_streamingBubble removeFromSuperview];
-        _streamingBubble = nil;
-    }
-
     NSString *text = _currentStreamText;
     if ([text length] == 0) text = @"...";
 
-    _streamingBubble = [BubbleView bubbleWithSender:@"RelicClaw"
-                                               time:[self currentTimeString]
-                                               text:text
-                                               side:BubbleSideLeft
-                                              color:RelicBubbleColor()
-                                           maxWidth:_maxBubbleW];
+    if (!_streamingBubble) {
+        _streamingBubble = [self bubbleViewWithSender:@"RelicClaw"
+                                                 time:[self currentTimeString]
+                                                 text:text
+                                                 side:BubbleSideLeft
+                                                color:RelicBubbleColor()];
+        [_scrollView addSubview:_streamingBubble];
+    } else {
+        [_streamingBubble configureWithSender:@"RelicClaw"
+                                         time:[self currentTimeString]
+                                         text:text
+                                         side:BubbleSideLeft
+                                        color:RelicBubbleColor()
+                                     maxWidth:_maxBubbleW];
+    }
     CGRect f = _streamingBubble.frame;
     f.origin = CGPointMake(_margin, _nextY);
     _streamingBubble.frame = f;
-    [_scrollView addSubview:_streamingBubble];
 
     _scrollView.contentSize = CGSizeMake(self.view.bounds.size.width,
                                          _nextY + [_streamingBubble totalHeight] + 24);
@@ -441,8 +456,9 @@ static UIColor *UserBubbleColor(void) {
 
 - (void)chatServiceDidFinishStreaming:(NSString *)finalText
 {
+    [self cancelStreamingBubbleRefresh];
     if (_streamingBubble) {
-        [_streamingBubble removeFromSuperview];
+        [self recycleBubble:_streamingBubble];
         _streamingBubble = nil;
     }
 
@@ -455,14 +471,16 @@ static UIColor *UserBubbleColor(void) {
                              text:finalText
                              side:BubbleSideLeft
                             color:RelicBubbleColor()];
+        [self requestAutoConversationTitleWithAssistantReply:finalText];
     }
 }
 
 - (void)chatServiceDidFailWithError:(NSString *)error
 {
+    [self cancelStreamingBubbleRefresh];
     [self removeTypingIndicator];
     if (_streamingBubble) {
-        [_streamingBubble removeFromSuperview];
+        [self recycleBubble:_streamingBubble];
         _streamingBubble = nil;
     }
 
@@ -477,51 +495,10 @@ static UIColor *UserBubbleColor(void) {
                         color:RelicBubbleColor()];
 }
 
-#pragma mark - Settings
-
-- (void)showSettings
+- (void)viewWillAppear:(BOOL)animated
 {
-    UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"\xE2\x9A\x99 \xE8\xAE\xBE\xE7\xBD\xAE"
-                                                    message:@"\xE6\x9C\x8D\xE5\x8A\xA1\xE5\x99\xA8\xE5\x9C\xB0\xE5\x9D\x80"
-                                                   delegate:self
-                                          cancelButtonTitle:@"\xE5\x8F\x96\xE6\xB6\x88"
-                                          otherButtonTitles:@"\xE4\xBF\x9D\xE5\xAD\x98", @"\xE6\xB8\x85\xE9\x99\xA4\xE5\xAF\xB9\xE8\xAF\x9D", nil];
-    alert.alertViewStyle = UIAlertViewStylePlainTextInput;
-    UITextField *field = [alert textFieldAtIndex:0];
-    field.text = _chatService.serverURL;
-    field.font = [UIFont systemFontOfSize:13];
-    field.placeholder = @"http://192.168.x.x:18789";
-    alert.tag = 100;
-    [alert show];
-}
-
-- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex
-{
-    if (alertView.tag != 100) return;
-
-    if (buttonIndex == 1) {
-        NSString *newURL = [[alertView textFieldAtIndex:0] text];
-        if ([newURL length] > 0) {
-            _chatService.serverURL = newURL;
-            [[NSUserDefaults standardUserDefaults] setObject:newURL forKey:kServerURLKey];
-            [[NSUserDefaults standardUserDefaults] synchronize];
-        }
-    } else if (buttonIndex == 2) {
-        [_chatService clearHistory];
-        [_displayMessages removeAllObjects];
-        [_layoutCache removeAllObjects];
-        /* Remove all visible bubbles */
-        for (NSNumber *key in [_visibleBubbles allKeys]) {
-            [[_visibleBubbles objectForKey:key] removeFromSuperview];
-        }
-        [_visibleBubbles removeAllObjects];
-        [self persistDisplayMessages];
-        _nextY = 10.0;
-        [self addBubbleWithSender:@"RelicClaw"
-                             text:@"\xF0\x9F\x91\x8B Hello, world!"
-                             side:BubbleSideLeft
-                            color:RelicBubbleColor()];
-    }
+    [super viewWillAppear:animated];
+    self.navigationItem.title = @"";
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField
@@ -593,12 +570,226 @@ static UIColor *UserBubbleColor(void) {
         [bv removeFromSuperview];
     }
     [_visibleBubbles removeAllObjects];
+    [_bubbleReusePool removeAllObjects];
+    [self invalidateTiledRange];
     [self tileVisibleBubbles];
 }
 
 - (void)dealloc
 {
+    [self cancelStreamingBubbleRefresh];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+#pragma mark - Conversation helpers
+
+- (NSString *)displayMessagesKey
+{
+    return [[ConversationStore sharedStore] displayMessagesKeyForConversationId:_conversationId];
+}
+
+- (void)reloadConversationTitle
+{
+    self.navigationItem.title = @"";
+}
+
+- (void)updateConversationPreviewWithText:(NSString *)text
+{
+    [[ConversationStore sharedStore] updatePreview:_conversationId text:text];
+}
+
+- (void)rebuildLayoutsFromMessages
+{
+    for (NSNumber *key in [_visibleBubbles allKeys]) {
+        BubbleView *bubble = [_visibleBubbles objectForKey:key];
+        [self recycleBubble:bubble];
+    }
+    [_visibleBubbles removeAllObjects];
+    [_layoutCache removeAllObjects];
+    [self invalidateTiledRange];
+
+    _nextY = 10.0;
+    for (NSDictionary *record in _displayMessages) {
+        [self appendLayoutForRecord:record];
+    }
+
+    _scrollView.contentSize = CGSizeMake(self.view.bounds.size.width, _nextY + 10);
+    [self tileVisibleBubbles];
+}
+
+- (BOOL)shouldAutoGenerateConversationTitle
+{
+    NSDictionary *conversation = [[ConversationStore sharedStore] conversationWithId:_conversationId];
+    NSString *title = [conversation objectForKey:@"title"];
+    if (![title isEqualToString:@"New Session"]) return NO;
+
+    return ([_displayMessages count] == 3);
+}
+
+- (NSString *)firstUserMessageText
+{
+    for (NSDictionary *record in _displayMessages) {
+        if ([[record objectForKey:@"side"] intValue] == BubbleSideRight) {
+            return [record objectForKey:@"text"];
+        }
+    }
+    return nil;
+}
+
+- (void)requestAutoConversationTitleWithAssistantReply:(NSString *)assistantReply
+{
+    if (![self shouldAutoGenerateConversationTitle]) return;
+
+    NSString *userMessage = [self firstUserMessageText];
+    if (![userMessage length] || ![assistantReply length]) return;
+
+    [_chatService requestShortTitleForUserMessage:userMessage
+                                   assistantReply:assistantReply
+                                       completion:^(NSString *title) {
+        if (![title length]) return;
+
+        NSDictionary *conversation = [[ConversationStore sharedStore] conversationWithId:_conversationId];
+        if (![[conversation objectForKey:@"title"] isEqualToString:@"New Session"]) return;
+
+        [[ConversationStore sharedStore] renameConversation:_conversationId title:title];
+    }];
+}
+
+#pragma mark - Bubble reuse
+
+- (BubbleView *)bubbleViewWithSender:(NSString *)sender
+                                time:(NSString *)time
+                                text:(NSString *)text
+                                side:(BubbleSide)side
+                               color:(UIColor *)color
+{
+    BubbleView *bubble = [self dequeueReusableBubble];
+    if (!bubble) {
+        bubble = [BubbleView bubbleWithSender:sender
+                                         time:time
+                                         text:text
+                                         side:side
+                                        color:color
+                                     maxWidth:_maxBubbleW];
+    } else {
+        [bubble configureWithSender:sender
+                               time:time
+                               text:text
+                               side:side
+                              color:color
+                           maxWidth:_maxBubbleW];
+    }
+    return bubble;
+}
+
+- (BubbleView *)bubbleViewForRecord:(NSDictionary *)record
+{
+    BubbleSide side = (BubbleSide)[[record objectForKey:@"side"] intValue];
+    UIColor *color = (side == BubbleSideRight) ? UserBubbleColor() : RelicBubbleColor();
+    return [self bubbleViewWithSender:[record objectForKey:@"sender"]
+                                 time:[record objectForKey:@"time"]
+                                 text:[record objectForKey:@"text"]
+                                 side:side
+                                color:color];
+}
+
+- (BubbleView *)dequeueReusableBubble
+{
+    BubbleView *bubble = [_bubbleReusePool lastObject];
+    if (!bubble) return nil;
+
+    [_bubbleReusePool removeLastObject];
+    bubble.alpha = 1.0;
+    return bubble;
+}
+
+- (void)recycleBubble:(BubbleView *)bubble
+{
+    if (!bubble) return;
+
+    bubble.alpha = 1.0;
+    [bubble removeFromSuperview];
+    [_bubbleReusePool addObject:bubble];
+}
+
+#pragma mark - Streaming refresh
+
+- (void)scheduleStreamingBubbleRefresh
+{
+    if (_streamRefreshScheduled) return;
+
+    _streamRefreshScheduled = YES;
+    [self performSelector:@selector(flushStreamingBubbleRefresh)
+               withObject:nil
+               afterDelay:kStreamingRefreshInterval];
+}
+
+- (void)flushStreamingBubbleRefresh
+{
+    _streamRefreshScheduled = NO;
+    [self rebuildStreamingBubble];
+}
+
+- (void)cancelStreamingBubbleRefresh
+{
+    _streamRefreshScheduled = NO;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(flushStreamingBubbleRefresh)
+                                               object:nil];
+}
+
+#pragma mark - Visible range
+
+- (void)invalidateTiledRange
+{
+    _tiledRangeStart = NSNotFound;
+    _tiledRangeEnd = NSNotFound;
+}
+
+- (void)neededBubbleRangeForTop:(CGFloat)rangeTop
+                         bottom:(CGFloat)rangeBottom
+                          start:(NSInteger *)start
+                            end:(NSInteger *)end
+{
+    NSUInteger count = [_layoutCache count];
+    if (count == 0) {
+        if (start) *start = NSNotFound;
+        if (end) *end = NSNotFound;
+        return;
+    }
+
+    NSUInteger lo = 0;
+    NSUInteger hi = count;
+    while (lo < hi) {
+        NSUInteger mid = (lo + hi) / 2;
+        CGFloat y = [[[_layoutCache objectAtIndex:mid] objectForKey:@"y"] floatValue];
+        CGFloat h = [[[_layoutCache objectAtIndex:mid] objectForKey:@"h"] floatValue];
+        if ((y + h) < rangeTop) lo = mid + 1;
+        else hi = mid;
+    }
+
+    if (lo >= count) {
+        if (start) *start = NSNotFound;
+        if (end) *end = NSNotFound;
+        return;
+    }
+
+    CGFloat firstY = [[[_layoutCache objectAtIndex:lo] objectForKey:@"y"] floatValue];
+    if (firstY > rangeBottom) {
+        if (start) *start = NSNotFound;
+        if (end) *end = NSNotFound;
+        return;
+    }
+
+    NSUInteger last = lo;
+    while ((last + 1) < count) {
+        CGFloat nextY = [[[_layoutCache objectAtIndex:last + 1] objectForKey:@"y"] floatValue];
+        if (nextY > rangeBottom) break;
+        last++;
+    }
+
+    if (start) *start = (NSInteger)lo;
+    if (end) *end = (NSInteger)last;
 }
 
 @end

@@ -1,8 +1,32 @@
 #import "ChatService.h"
 
 static const NSInteger kMaxHistoryCount = 20;
-static NSString *const kHistoryKey = @"RelicClaw_ChatHistory";
 static const NSTimeInterval kTokenInterval = 0.05;
+
+static NSString *RelicNormalizedConversationTitle(NSString *title)
+{
+    if (![title length]) return nil;
+
+    NSString *normalized = [title stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+    normalized = [normalized stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    normalized = [normalized stringByReplacingOccurrencesOfString:@"\"" withString:@""];
+    normalized = [normalized stringByReplacingOccurrencesOfString:@"'" withString:@""];
+    normalized = [normalized stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+
+    while ([normalized hasPrefix:@"《"] || [normalized hasPrefix:@"“"] || [normalized hasPrefix:@"["]) {
+        normalized = [[normalized substringFromIndex:1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+    while ([normalized hasSuffix:@"》"] || [normalized hasSuffix:@"”"] || [normalized hasSuffix:@"]"]) {
+        normalized = [[normalized substringToIndex:[normalized length] - 1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+
+    if ([normalized length] > 24) {
+        normalized = [normalized substringToIndex:24];
+        normalized = [normalized stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+
+    return [normalized length] > 0 ? normalized : nil;
+}
 
 @implementation ChatService {
     NSMutableArray   *_history;
@@ -14,16 +38,20 @@ static const NSTimeInterval kTokenInterval = 0.05;
 
     NSMutableArray   *_tokenQueue;
     BOOL              _streamDone;
+    NSString         *_conversationId;
 }
 
-- (id)initWithServerURL:(NSString *)url authToken:(NSString *)token
+@synthesize conversationId = _conversationId;
+
+- (id)initWithServerURL:(NSString *)url authToken:(NSString *)token conversationId:(NSString *)conversationId
 {
     self = [super init];
     if (self) {
         _serverURL = [url copy];
         _authToken = [token copy];
+        _conversationId = [conversationId length] > 0 ? [conversationId copy] : @"default";
 
-        NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kHistoryKey];
+        NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:[self historyKey]];
         if ([saved count] > 0) {
             _history = [saved mutableCopy];
         } else {
@@ -101,6 +129,76 @@ static const NSTimeInterval kTokenInterval = 0.05;
     [self persistHistory];
 }
 
+- (void)requestShortTitleForUserMessage:(NSString *)userMessage
+                         assistantReply:(NSString *)assistantReply
+                             completion:(ChatServiceTitleCompletion)completion
+{
+    if (![userMessage length] || ![assistantReply length]) {
+        if (completion) completion(nil);
+        return;
+    }
+
+    NSDictionary *body = @{
+        @"model": @"openclaw:main",
+        @"stream": @NO,
+        @"messages": @[
+            @{
+                @"role": @"system",
+                @"content": @"你是一个会话标题生成器。请根据用户首轮任务生成一个非常短的标题。"
+                             @"只返回标题本身，不要解释，不要引号，不要标点，控制在 2 到 6 个词或 12 个汉字以内。"
+            },
+            @{
+                @"role": @"user",
+                @"content": [NSString stringWithFormat:@"用户首条消息：%@\n助手首条回复：%@\n请给这个会话起标题。", userMessage, assistantReply]
+            }
+        ]
+    };
+
+    NSError *jsonErr = nil;
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:body options:0 error:&jsonErr];
+    if (jsonErr || !jsonData) {
+        if (completion) completion(nil);
+        return;
+    }
+
+    NSString *endpoint = [_serverURL stringByAppendingString:@"/v1/chat/completions"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:endpoint]
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:60.0];
+    [req setHTTPMethod:@"POST"];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    if ([_authToken length] > 0) {
+        [req setValue:[@"Bearer " stringByAppendingString:_authToken]
+            forHTTPHeaderField:@"Authorization"];
+    }
+    [req setHTTPBody:jsonData];
+
+    [NSURLConnection sendAsynchronousRequest:req
+                                       queue:[NSOperationQueue mainQueue]
+                           completionHandler:^(NSURLResponse *response, NSData *data, NSError *error) {
+        if (error || !data) {
+            if (completion) completion(nil);
+            return;
+        }
+
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![json isKindOfClass:[NSDictionary class]]) {
+            if (completion) completion(nil);
+            return;
+        }
+
+        NSArray *choices = [json objectForKey:@"choices"];
+        NSString *content = nil;
+        if ([choices count] > 0) {
+            content = [[[choices objectAtIndex:0] objectForKey:@"message"] objectForKey:@"content"];
+        }
+
+        if (completion) {
+            completion(RelicNormalizedConversationTitle(content));
+        }
+    }];
+}
+
 #pragma mark - Internal
 
 - (void)trimHistory
@@ -112,7 +210,12 @@ static const NSTimeInterval kTokenInterval = 0.05;
 
 - (void)persistHistory
 {
-    [[NSUserDefaults standardUserDefaults] setObject:[_history copy] forKey:kHistoryKey];
+    [[NSUserDefaults standardUserDefaults] setObject:[_history copy] forKey:[self historyKey]];
+}
+
+- (NSString *)historyKey
+{
+    return [NSString stringWithFormat:@"RelicClaw_ChatHistory_%@", _conversationId];
 }
 
 - (void)failWithMessage:(NSString *)msg

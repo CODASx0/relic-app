@@ -72,7 +72,7 @@ OBJ_DIR="$BUILD_DIR/obj"
 rm -rf "$OBJ_DIR"
 mkdir -p "$OBJ_DIR"
 
-SRCS=("$SRC_DIR"/main.m "$SRC_DIR"/AppDelegate.m "$SRC_DIR"/ViewController.m "$SRC_DIR"/BubbleView.m "$SRC_DIR"/AquaSendButton.m "$SRC_DIR"/ChatService.m)
+SRCS=("$SRC_DIR"/main.m "$SRC_DIR"/AppDelegate.m "$SRC_DIR"/ConversationStore.m "$SRC_DIR"/ConversationListViewController.m "$SRC_DIR"/ViewController.m "$SRC_DIR"/BubbleView.m "$SRC_DIR"/AquaSendButton.m "$SRC_DIR"/ChatService.m)
 OBJS=()
 
 for src in "${SRCS[@]}"; do

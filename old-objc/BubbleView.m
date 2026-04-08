@@ -5,29 +5,62 @@ static const CGFloat kBubbleRadius  = 16.0;
 static const CGFloat kPadH          = 12.0;
 static const CGFloat kPadV          = 8.0;
 static const CGFloat kMinBubbleH    = 30.0;
-static const CGFloat kHeaderGap     = 3.0;
+static const CGFloat kHeaderGap     = 4.5;
+static const CGFloat kHeaderPadV    = 2.0;
 static const CGFloat kNameFontSize  = 11.0;
 static const CGFloat kTextFontSize  = 13.0;
+
+static UIFont *RelicBubbleNameFont(void)
+{
+    static UIFont *font = nil;
+    if (!font) font = [UIFont systemFontOfSize:kNameFontSize];
+    return font;
+}
+
+static UIFont *RelicBubbleTextFont(void)
+{
+    static UIFont *font = nil;
+    if (!font) font = [UIFont systemFontOfSize:kTextFontSize];
+    return font;
+}
+
+static CGSize RelicBubbleTextSize(NSString *text, CGFloat maxWidth)
+{
+    NSString *safeText = text ?: @"";
+    CGSize measured = [safeText sizeWithFont:RelicBubbleTextFont()
+                           constrainedToSize:CGSizeMake(maxWidth, CGFLOAT_MAX)
+                               lineBreakMode:NSLineBreakByWordWrapping];
+    measured.width = ceilf(measured.width);
+    measured.height = ceilf(measured.height);
+    return measured;
+}
+
+static CGFloat RelicBubbleHeaderHeight(void)
+{
+    static CGFloat height = 0.0f;
+    if (height <= 0.0f) {
+        height = ceilf([@"X" sizeWithFont:RelicBubbleNameFont()].height) + kHeaderPadV;
+    }
+    return height;
+}
 
 #pragma mark - BubbleView
 
 @implementation BubbleView {
     CGFloat _totalHeight;
+    UILabel *_headerLabel;
+    UIView *_bubbleContainer;
+    CALayer *_fillLayer;
+    CAGradientLayer *_shineLayer;
+    UILabel *_textLabel;
 }
 
 + (CGFloat)heightForText:(NSString *)text sender:(NSString *)sender maxWidth:(CGFloat)maxWidth
 {
-    UIFont *nameFont = [UIFont systemFontOfSize:kNameFontSize];
-    UIFont *textFont = [UIFont systemFontOfSize:kTextFontSize];
-
-    CGFloat textMaxW = maxWidth * 0.9 - kPadH * 2;
-    CGSize textSize = [text sizeWithFont:textFont
-                       constrainedToSize:CGSizeMake(textMaxW, CGFLOAT_MAX)
-                           lineBreakMode:NSLineBreakByWordWrapping];
-
-    CGFloat bubbleH = MAX(textSize.height + kPadV * 2, kMinBubbleH);
-    CGFloat headerH = [@"X" sizeWithFont:nameFont].height;
-    return headerH + kHeaderGap + bubbleH + 4;
+    CGFloat textMaxW = maxWidth * 0.9f - kPadH * 2.0f;
+    CGSize textSize = RelicBubbleTextSize(text, textMaxW);
+    CGFloat bubbleH = MAX(textSize.height + kPadV * 2.0f, kMinBubbleH);
+    return RelicBubbleHeaderHeight() + kHeaderGap + bubbleH + 4.0f;
 }
 
 + (BubbleView *)bubbleWithSender:(NSString *)sender
@@ -39,127 +72,132 @@ static const CGFloat kTextFontSize  = 13.0;
 {
     BubbleView *v = [[BubbleView alloc] init];
     if (v) {
-        v.backgroundColor = [UIColor clearColor];
-        [v buildWithSender:sender time:time text:text side:side color:color maxWidth:maxWidth];
+        [v configureWithSender:sender time:time text:text side:side color:color maxWidth:maxWidth];
     }
     return v;
 }
 
-- (void)buildWithSender:(NSString *)sender
-                   time:(NSString *)time
-                   text:(NSString *)text
-                   side:(BubbleSide)side
-                  color:(UIColor *)color
-               maxWidth:(CGFloat)maxWidth
+- (id)init
 {
-    UIFont *nameFont = [UIFont systemFontOfSize:kNameFontSize];
-    UIFont *textFont = [UIFont systemFontOfSize:kTextFontSize];
+    self = [super initWithFrame:CGRectZero];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
 
-    UIColor *nameColor = [UIColor colorWithRed:0.40 green:0.40 blue:0.40 alpha:1.0];
-    UIColor *timeColor = [UIColor colorWithRed:0.62 green:0.62 blue:0.62 alpha:1.0];
+        _headerLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _headerLabel.backgroundColor = [UIColor clearColor];
+        _headerLabel.opaque = NO;
+        [self addSubview:_headerLabel];
 
-    UIColor *bubbleColor = color;
+        _bubbleContainer = [[UIView alloc] initWithFrame:CGRectZero];
+        _bubbleContainer.backgroundColor = [UIColor clearColor];
+        _bubbleContainer.opaque = NO;
+        _bubbleContainer.layer.shadowColor = [UIColor blackColor].CGColor;
+        _bubbleContainer.layer.shadowOffset = CGSizeMake(0, 1.0f);
+        _bubbleContainer.layer.shadowRadius = 2.0f;
+        _bubbleContainer.layer.shadowOpacity = 0.16f;
+        _bubbleContainer.layer.shouldRasterize = YES;
+        _bubbleContainer.layer.rasterizationScale = [[UIScreen mainScreen] scale];
+        [self addSubview:_bubbleContainer];
 
-    CGFloat textMaxW = maxWidth * 0.9 - kPadH * 2;
+        _fillLayer = [CALayer layer];
+        _fillLayer.cornerRadius = kBubbleRadius;
+        _fillLayer.masksToBounds = YES;
+        _fillLayer.borderColor = [UIColor colorWithWhite:0 alpha:0.16].CGColor;
+        _fillLayer.borderWidth = 0.5f;
+        [_bubbleContainer.layer addSublayer:_fillLayer];
 
-    CGSize textSize = [text sizeWithFont:textFont
-                       constrainedToSize:CGSizeMake(textMaxW, CGFLOAT_MAX)
-                           lineBreakMode:NSLineBreakByWordWrapping];
+        _shineLayer = [CAGradientLayer layer];
+        _shineLayer.startPoint = CGPointMake(0.5f, 0.0f);
+        _shineLayer.endPoint = CGPointMake(0.5f, 1.0f);
+        _shineLayer.colors = @[
+            (id)[UIColor colorWithWhite:1.0 alpha:0.78].CGColor,
+            (id)[UIColor colorWithWhite:1.0 alpha:0.22].CGColor,
+            (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor
+        ];
+        _shineLayer.locations = @[@0.0f, @0.62f, @1.0f];
+        [_fillLayer addSublayer:_shineLayer];
 
-    CGFloat bubbleW = textSize.width + kPadH * 2;
-    CGFloat bubbleH = MAX(textSize.height + kPadV * 2, kMinBubbleH);
+        _textLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _textLabel.font = RelicBubbleTextFont();
+        _textLabel.numberOfLines = 0;
+        _textLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        _textLabel.backgroundColor = [UIColor clearColor];
+        _textLabel.opaque = NO;
+        _textLabel.textColor = [UIColor blackColor];
+        [_bubbleContainer addSubview:_textLabel];
+    }
+    return self;
+}
 
-    // Header
-    NSString *header = [NSString stringWithFormat:@"%@  %@", sender, time];
-    UILabel *headerLabel = [[UILabel alloc] init];
-    headerLabel.backgroundColor = [UIColor clearColor];
+- (void)configureWithSender:(NSString *)sender
+                       time:(NSString *)time
+                       text:(NSString *)text
+                       side:(BubbleSide)side
+                      color:(UIColor *)color
+                   maxWidth:(CGFloat)maxWidth
+{
+    UIFont *nameFont = RelicBubbleNameFont();
+    UIColor *nameColor = [UIColor colorWithRed:0.40f green:0.40f blue:0.40f alpha:1.0f];
+    UIColor *timeColor = [UIColor colorWithRed:0.62f green:0.62f blue:0.62f alpha:1.0f];
 
+    NSString *safeSender = sender ?: @"";
+    NSString *safeTime = time ?: @"";
+    NSString *safeText = text ?: @"";
+    UIColor *bubbleColor = color ?: [UIColor whiteColor];
+
+    CGFloat textMaxW = maxWidth * 0.9f - kPadH * 2.0f;
+    CGSize textSize = RelicBubbleTextSize(safeText, textMaxW);
+    CGFloat bubbleW = textSize.width + kPadH * 2.0f;
+    CGFloat bubbleH = MAX(textSize.height + kPadV * 2.0f, kMinBubbleH);
+    CGFloat headerH = RelicBubbleHeaderHeight();
+
+    NSString *header = [safeTime length] > 0
+        ? [NSString stringWithFormat:@"%@  %@", safeSender, safeTime]
+        : safeSender;
     NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:header];
-    [attr addAttribute:NSFontAttributeName value:nameFont range:NSMakeRange(0, [sender length])];
-    [attr addAttribute:NSForegroundColorAttributeName value:nameColor range:NSMakeRange(0, [sender length])];
-    NSRange timeRange = NSMakeRange([sender length] + 2, [time length]);
-    [attr addAttribute:NSFontAttributeName value:nameFont range:timeRange];
-    [attr addAttribute:NSForegroundColorAttributeName value:timeColor range:timeRange];
-    headerLabel.attributedText = attr;
-    [headerLabel sizeToFit];
+    if ([safeSender length] > 0) {
+        [attr addAttribute:NSFontAttributeName value:nameFont range:NSMakeRange(0, [safeSender length])];
+        [attr addAttribute:NSForegroundColorAttributeName value:nameColor range:NSMakeRange(0, [safeSender length])];
+    }
+    if ([safeTime length] > 0) {
+        NSRange timeRange = NSMakeRange([safeSender length] + 2, [safeTime length]);
+        [attr addAttribute:NSFontAttributeName value:nameFont range:timeRange];
+        [attr addAttribute:NSForegroundColorAttributeName value:timeColor range:timeRange];
+    }
+    _headerLabel.attributedText = attr;
+    [_headerLabel sizeToFit];
+    CGFloat measuredHeaderHeight = ceilf(_headerLabel.frame.size.height) + kHeaderPadV;
+    CGFloat actualHeaderH = MAX(headerH, measuredHeaderHeight);
+    CGFloat totalH = actualHeaderH + kHeaderGap + bubbleH;
 
-    CGFloat headerH = headerLabel.frame.size.height;
-    CGFloat totalH = headerH + kHeaderGap + bubbleH;
+    CGFloat totalW = (side == BubbleSideLeft)
+        ? MAX(bubbleW, _headerLabel.frame.size.width) + 6.0f
+        : maxWidth;
+
+    self.frame = CGRectMake(0, 0, totalW, totalH + 4.0f);
+    _totalHeight = totalH + 4.0f;
 
     if (side == BubbleSideLeft) {
-        CGFloat totalW = MAX(bubbleW, headerLabel.frame.size.width) + 6;
-        self.frame = CGRectMake(0, 0, totalW, totalH + 4);
-        headerLabel.frame = CGRectMake(0, 0, headerLabel.frame.size.width, headerH);
+        _headerLabel.frame = CGRectMake(0, 0, _headerLabel.frame.size.width, actualHeaderH);
+        _bubbleContainer.frame = CGRectMake(0, actualHeaderH + kHeaderGap, bubbleW, bubbleH);
     } else {
-        CGFloat totalW = maxWidth;
-        self.frame = CGRectMake(0, 0, totalW, totalH + 4);
-        headerLabel.frame = CGRectMake(totalW - headerLabel.frame.size.width, 0,
-                                       headerLabel.frame.size.width, headerH);
-    }
-    _totalHeight = totalH + 4;
-    [self addSubview:headerLabel];
-
-    // Aqua bubble
-    UIView *bubbleContainer = [[UIView alloc] init];
-    bubbleContainer.backgroundColor = [UIColor clearColor];
-
-    if (side == BubbleSideLeft) {
-        bubbleContainer.frame = CGRectMake(0, headerH + kHeaderGap, bubbleW, bubbleH);
-    } else {
-        bubbleContainer.frame = CGRectMake(self.frame.size.width - bubbleW, headerH + kHeaderGap, bubbleW, bubbleH);
+        _headerLabel.frame = CGRectMake(totalW - _headerLabel.frame.size.width, 0,
+                                        _headerLabel.frame.size.width, actualHeaderH);
+        _bubbleContainer.frame = CGRectMake(totalW - bubbleW, actualHeaderH + kHeaderGap, bubbleW, bubbleH);
     }
 
-    // Shadow with explicit path (GPU-composited, no backing store)
-    bubbleContainer.layer.shadowColor = [UIColor blackColor].CGColor;
-    bubbleContainer.layer.shadowOffset = CGSizeMake(0, 1.5);
-    bubbleContainer.layer.shadowRadius = 3.0;
-    bubbleContainer.layer.shadowOpacity = 0.22;
-    UIBezierPath *shadowBP = [UIBezierPath bezierPathWithRoundedRect:bubbleContainer.bounds
-                                                        cornerRadius:kBubbleRadius];
-    bubbleContainer.layer.shadowPath = shadowBP.CGPath;
+    _bubbleContainer.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:_bubbleContainer.bounds
+                                                                   cornerRadius:kBubbleRadius].CGPath;
 
-    // Fill + rounded corners via CALayer properties (no backing store)
-    CALayer *fillLayer = [CALayer layer];
-    fillLayer.frame = bubbleContainer.bounds;
-    fillLayer.backgroundColor = bubbleColor.CGColor;
-    fillLayer.cornerRadius = kBubbleRadius;
-    fillLayer.masksToBounds = YES;
-    fillLayer.borderColor = [UIColor colorWithWhite:0 alpha:0.18].CGColor;
-    fillLayer.borderWidth = 0.5;
+    _fillLayer.frame = _bubbleContainer.bounds;
+    _fillLayer.backgroundColor = bubbleColor.CGColor;
 
-    // Top shine (small fixed-height CAGradientLayer, procedural — no bitmap)
-    CAGradientLayer *shine = [CAGradientLayer layer];
-    shine.frame = CGRectMake(5, 1, bubbleW - 10, 11);
-    shine.colors = @[(id)[UIColor colorWithWhite:1.0 alpha:0.85].CGColor,
-                     (id)[UIColor colorWithWhite:1.0 alpha:0.15].CGColor];
-    shine.startPoint = CGPointMake(0.5, 0);
-    shine.endPoint   = CGPointMake(0.5, 1);
-    shine.cornerRadius = 5;
-    [fillLayer addSublayer:shine];
+    CGFloat shineHeight = MIN(14.0f, MAX(8.0f, bubbleH * 0.28f));
+    _shineLayer.frame = CGRectMake(0.5f, 0.5f, bubbleW - 1.0f, shineHeight);
 
-    // Bottom glow (small fixed-height CAGradientLayer)
-    CGFloat glowH = MIN(20, bubbleH * 0.4);
-    CAGradientLayer *glow = [CAGradientLayer layer];
-    glow.frame = CGRectMake(0, bubbleH - glowH, bubbleW, glowH);
-    glow.colors = @[(id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
-                    (id)[UIColor colorWithWhite:1.0 alpha:0.40].CGColor];
-    glow.startPoint = CGPointMake(0.5, 0);
-    glow.endPoint   = CGPointMake(0.5, 1);
-    [fillLayer addSublayer:glow];
-
-    [bubbleContainer.layer addSublayer:fillLayer];
-
-    UILabel *textLabel = [[UILabel alloc] init];
-    textLabel.font = textFont;
-    textLabel.text = text;
-    textLabel.numberOfLines = 0;
-    textLabel.lineBreakMode = NSLineBreakByWordWrapping;
-    textLabel.backgroundColor = [UIColor clearColor];
-    textLabel.textColor = [UIColor blackColor];
-    textLabel.frame = CGRectMake(kPadH, kPadV, textSize.width, textSize.height);
-
-    [bubbleContainer addSubview:textLabel];
-    [self addSubview:bubbleContainer];
+    _textLabel.text = safeText;
+    _textLabel.frame = CGRectMake(kPadH, kPadV, textSize.width, textSize.height);
 }
 
 - (CGFloat)totalHeight

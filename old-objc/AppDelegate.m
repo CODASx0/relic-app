@@ -1,5 +1,5 @@
 #import "AppDelegate.h"
-#import "ViewController.h"
+#import "ConversationListViewController.h"
 
 @implementation AppDelegate
 
@@ -7,7 +7,7 @@
 {
     self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
     
-    ViewController *rootViewController = [[ViewController alloc] init];
+    ConversationListViewController *rootViewController = [[ConversationListViewController alloc] init];
     UINavigationController *navController = [[UINavigationController alloc] initWithRootViewController:rootViewController];
     
     self.window.rootViewController = navController;
